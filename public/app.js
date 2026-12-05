@@ -1,6 +1,8 @@
 // The whole UI: apps on the left, feedback in the middle, the selected message and its issue form on the right.
-const FILTERS = { new: "New", open: "Issue open", closed: "Closed", dismissed: "Dismissed", all: "All" };
-const state = { channels: [], items: [], app: "all", filter: "new", selected: null };
+const FILTERS = { new: "New", open: "Open", closed: "Closed", dismissed: "Dismissed", all: "All" };
+const CACHE = "feedback-desk:data";
+// view: "loading" until the first data (cached or fresh), "settings" for the settings form, else "inbox".
+const state = { channels: [], items: [], app: "all", filter: "new", selected: null, view: "loading" };
 
 const $ = (id) => document.getElementById(id);
 
@@ -22,22 +24,27 @@ function ago(date) {
     return new Date(date).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 }
 
+const skeletonRows = (count, className) => Array.from({ length: count }, () => h("li", { className: `skeleton ${className}`, ariaHidden: "true" }, h("span"), h("span")));
+
 function renderApps() {
+    $("settings").ariaCurrent = String(state.view === "settings");
+    if (state.view === "loading") return $("app-list").replaceChildren(...skeletonRows(4, "app"));
     const newCount = (channelId) => state.items.filter((i) => status(i) === "new" && (channelId === "all" || i.channelId === channelId)).length;
     const entry = (id, name) =>
-        h("button", { type: "button", ariaCurrent: String(state.app === id), onclick: () => { state.app = id; render(); } },
+        h("button", { type: "button", ariaCurrent: String(state.view !== "settings" && state.app === id), onclick: () => { state.app = id; if (state.view === "settings") state.view = "inbox"; render(); } },
             h("span", {}, name), h("span", { className: "count" }, String(newCount(id) || "")));
-    $("apps").replaceChildren(entry("all", "All apps"), ...state.channels.map((c) => entry(c.id, `#${c.name}`)));
+    $("app-list").replaceChildren(...[entry("all", "All apps"), ...state.channels.map((c) => entry(c.id, `#${c.name}`))].map((button) => h("li", {}, button)));
 }
 
 function renderList() {
     $("filters").replaceChildren(...Object.entries(FILTERS).map(([key, label]) =>
         h("button", { type: "button", role: "tab", ariaSelected: String(state.filter === key), onclick: () => { state.filter = key; render(); } }, label)));
 
+    if (state.view === "loading") return $("list").replaceChildren(...skeletonRows(6, "row"));
     const items = shown();
     $("list").replaceChildren(...(items.length
         ? items.map((item) => h("li", {},
-            h("button", { type: "button", ariaCurrent: String(state.selected === item.id), onclick: () => { state.selected = item.id; render(); } },
+            h("button", { type: "button", ariaCurrent: String(state.selected === item.id), onclick: () => { state.selected = item.id; state.view = "inbox"; render(); } },
                 h("span", { className: `mark ${status(item)}`, title: FILTERS[status(item)] }),
                 h("span", { className: "text" }, item.text),
                 h("span", { className: "date" }, ago(item.date)),
@@ -47,6 +54,9 @@ function renderList() {
 }
 
 function renderDetail() {
+    // Don't rebuild an open settings form: a background refresh would wipe what was typed.
+    if (state.view === "settings") return $("detail").querySelector(".settings") || renderSettings();
+    if (state.view === "loading") return $("detail").replaceChildren();
     const item = state.items.find((i) => i.id === state.selected);
     if (!item) return $("detail").replaceChildren(h("p", { className: "empty" }, state.items.length ? "Pick a message." : ""));
 
@@ -86,6 +96,7 @@ function renderDetail() {
                     labels: labelsInput.value.split(",").map((l) => l.trim()).filter(Boolean),
                 });
                 item.issue = result.issue;
+                saveCache();
                 render();
                 if (result.warning) $("detail").append(h("p", { className: "error", role: "alert" }, result.warning));
             } catch (e) {
@@ -107,6 +118,7 @@ async function setDismissed(item, dismissed, button, error) {
     try {
         await api("/api/dismiss", { channelId: item.channelId, messageId: item.id, dismissed });
         item.dismissed = dismissed;
+        saveCache();
         render();
     } catch (e) {
         error.textContent = e.message;
@@ -127,16 +139,80 @@ function render() {
     renderDetail();
 }
 
-async function load() {
-    $("refresh").disabled = true;
+async function renderSettings() {
+    const error = h("p", { className: "error", role: "alert" });
+    $("detail").replaceChildren(h("h2", {}, "Settings"), error);
+    let current;
     try {
-        Object.assign(state, await api("/api/feedback"));
-        render();
+        current = await api("/api/settings");
     } catch (e) {
-        $("detail").replaceChildren(h("p", { className: "error", role: "alert" }, `Couldn't load: ${e.message}`));
+        return (error.textContent = e.message);
     }
-    $("refresh").disabled = false;
+    const secret = (key, label, hint) => h("label", {}, label,
+        h("input", { name: key, type: "password", autocomplete: "off", placeholder: current[key] ? "Saved. Leave empty to keep it." : "Not set" }),
+        h("span", { className: "hint" }, hint));
+    const save = h("button", { type: "submit", className: "primary" }, "Save");
+    const removePassword = current.PASSWORD && h("button", { type: "button", onclick: () => submit(["PASSWORD"]) }, "Remove password");
+    const form = h("form", { className: "settings", onsubmit: (event) => { event.preventDefault(); submit([]); } },
+        secret("DISCORD_BOT_TOKEN", "Discord bot token", "Needs Message Content intent, Manage Webhooks, Add Reactions, Create Public Threads, Send Messages in Threads."),
+        h("label", {}, "Discord server ID", h("input", { name: "DISCORD_GUILD_ID", inputMode: "numeric", value: current.DISCORD_GUILD_ID })),
+        secret("GITHUB_TOKEN", "GitHub token", "Fine-grained, with Issues: read and write on the app repos."),
+        secret("PASSWORD", "Dashboard password", "Asked for by the browser, any username. Empty means no password."),
+        h("div", { className: "actions" }, save, removePassword));
+    $("detail").replaceChildren(h("h2", {}, "Settings"), form, error);
+
+    async function submit(clear) {
+        save.disabled = true;
+        error.textContent = "";
+        try {
+            const values = Object.fromEntries(new FormData(form));
+            await api("/api/settings", { values, clear });
+            state.view = "inbox";
+            await load();
+            if (state.view === "settings") {
+                save.disabled = false;
+                error.textContent = "Saved, but a token or the server ID is still missing.";
+            }
+        } catch (e) {
+            error.textContent = e.message;
+            save.disabled = false;
+        }
+    }
 }
 
+function saveCache() {
+    try { localStorage.setItem(CACHE, JSON.stringify({ channels: state.channels, items: state.items })); } catch {}
+}
+
+async function load() {
+    const refresh = $("refresh");
+    refresh.disabled = true;
+    refresh.textContent = "Refreshing…";
+    try {
+        Object.assign(state, await api("/api/feedback"));
+        if (state.view === "loading") state.view = "inbox";
+        saveCache();
+        render();
+    } catch (e) {
+        if (e.message === "not configured") {
+            state.view = "settings";
+            render();
+        } else {
+            if (state.view === "loading") state.view = "inbox";
+            render();
+            $("detail").prepend(h("p", { className: "error", role: "alert" }, `Couldn't load: ${e.message}`));
+        }
+    }
+    refresh.disabled = false;
+    refresh.textContent = "Refresh";
+}
+
+// Show the last result right away, then fetch fresh data.
+try {
+    const cached = JSON.parse(localStorage.getItem(CACHE));
+    if (cached?.items) Object.assign(state, cached, { view: "inbox" });
+} catch {}
+render();
 $("refresh").onclick = load;
+$("settings").onclick = () => { state.view = "settings"; render(); };
 load();
