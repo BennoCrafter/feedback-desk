@@ -6,4 +6,6 @@ services:
       - TZ=${TZ:-Europe/Berlin}
     ports:
       - "${HOST_PORT:-3000}:3000"
+    volumes:
+      - ${DATA:-./data}:/app/data   # settings saved in the web UI
     restart: unless-stopped

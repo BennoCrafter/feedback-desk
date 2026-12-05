@@ -1,23 +1,46 @@
 // feedback-desk: lists portfolio feedback from Discord, files GitHub issues for it and links them back.
 // Discord and GitHub are the only stores: an issue links to its message with a hidden marker in its
-// body, a ❌ reaction marks a message dismissed. Env: see .env.example.
+// body, a ❌ reaction marks a message dismissed. Settings: env (see .env.example), overridden by
+// the ones saved in the web UI to data/settings.json.
 const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const PORT = process.env.PORT || 3000;
 const { parseMessage, draftIssue, marker, markedMessage } = require("./lib");
 
-const { DISCORD_BOT_TOKEN, DISCORD_GUILD_ID: GUILD, GITHUB_TOKEN, PASSWORD, PORT = 3000 } = process.env;
-if (!DISCORD_BOT_TOKEN || !GUILD || !GITHUB_TOKEN) {
-    console.error("Set DISCORD_BOT_TOKEN, DISCORD_GUILD_ID and GITHUB_TOKEN.");
-    process.exit(1);
+const SETTINGS_FILE = path.join(__dirname, "data", "settings.json");
+const SETTING_KEYS = ["DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "GITHUB_TOKEN", "PASSWORD"];
+const SECRETS = ["DISCORD_BOT_TOKEN", "GITHUB_TOKEN", "PASSWORD"];
+let saved = {};
+try { saved = JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8")); } catch {}
+const setting = (key) => saved[key] ?? process.env[key] ?? "";
+const configured = () => ["DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "GITHUB_TOKEN"].every(setting);
+
+/** What the browser may see: the guild id, and only whether each secret is set. */
+function getSettings() {
+    return { DISCORD_GUILD_ID: setting("DISCORD_GUILD_ID"), ...Object.fromEntries(SECRETS.map((key) => [key, Boolean(setting(key))])) };
+}
+
+/** Empty fields keep the current value; `clear` lists keys to empty (e.g. to drop the password). */
+function saveSettings({ values = {}, clear = [] }) {
+    const next = { ...saved };
+    for (const key of SETTING_KEYS) {
+        if (typeof values[key] === "string" && values[key].trim()) next[key] = values[key].trim();
+        if (Array.isArray(clear) && clear.includes(key)) next[key] = "";
+    }
+    if (next.DISCORD_GUILD_ID && !/^\d+$/.test(next.DISCORD_GUILD_ID)) throw new Error("invalid");
+    fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true });
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(next, null, 2), { mode: 0o600 });
+    saved = next;
+    return getSettings();
 }
 
 async function discord(route, { method = "GET", body } = {}) {
     for (;;) {
         const res = await fetch(`https://discord.com/api/v10${route}`, {
             method,
-            headers: { Authorization: `Bot ${DISCORD_BOT_TOKEN}`, ...(body && { "Content-Type": "application/json" }) },
+            headers: { Authorization: `Bot ${setting("DISCORD_BOT_TOKEN")}`, ...(body && { "Content-Type": "application/json" }) },
             body: body && JSON.stringify(body),
         });
         if (res.status === 429) {
@@ -33,7 +56,7 @@ async function discord(route, { method = "GET", body } = {}) {
 async function github(route, { method = "GET", body } = {}) {
     const res = await fetch(route.startsWith("https:") ? route : `https://api.github.com${route}`, {
         method,
-        headers: { Authorization: `Bearer ${GITHUB_TOKEN}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+        headers: { Authorization: `Bearer ${setting("GITHUB_TOKEN")}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
         body: body && JSON.stringify(body),
     });
     if (!res.ok) throw new Error(`GitHub ${method} ${route}: ${res.status} ${await res.text()}`);
@@ -70,10 +93,11 @@ async function linkedIssues(repo) {
 
 /** Every channel with a webhook is an app channel; its webhook messages are the feedback. */
 async function listFeedback() {
-    const [webhooks, channels] = await Promise.all([discord(`/guilds/${GUILD}/webhooks`), discord(`/guilds/${GUILD}/channels`)]);
+    if (!configured()) throw new Error("not configured");
+    const [webhooks, channels] = await Promise.all([discord(`/guilds/${setting("DISCORD_GUILD_ID")}/webhooks`), discord(`/guilds/${setting("DISCORD_GUILD_ID")}/channels`)]);
     const channelIds = [...new Set(webhooks.map((hook) => hook.channel_id))];
     const messages = (await Promise.all(channelIds.map(channelMessages))).flat();
-    const items = messages.map((message) => parseMessage(message, GUILD)).filter(Boolean);
+    const items = messages.map((message) => parseMessage(message, setting("DISCORD_GUILD_ID"))).filter(Boolean);
 
     const repos = [...new Set(items.map((item) => item.repo).filter(Boolean))];
     const issues = Object.assign({}, ...(await Promise.all(repos.map(linkedIssues))));
@@ -89,7 +113,7 @@ async function createIssue({ channelId, messageId, title, body, labels }) {
     if (!/^\d+$/.test(channelId) || !/^\d+$/.test(messageId)) throw new Error("invalid");
     if (typeof title !== "string" || !title.trim() || typeof body !== "string" || !Array.isArray(labels)) throw new Error("invalid");
     // The repo comes from the message itself, never from the browser.
-    const item = parseMessage(await discord(`/channels/${channelId}/messages/${messageId}`), GUILD);
+    const item = parseMessage(await discord(`/channels/${channelId}/messages/${messageId}`), setting("DISCORD_GUILD_ID"));
     if (!item?.repo) throw new Error("This message has no repo.");
 
     const { data: issue } = await github(`/repos/${item.repo}/issues`, {
@@ -116,13 +140,14 @@ async function setDismissed({ channelId, messageId, dismissed }) {
 
 const STATIC = { "/": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css" };
-const API = { "/api/issues": createIssue, "/api/dismiss": setDismissed };
+const API = { "/api/issues": createIssue, "/api/dismiss": setDismissed, "/api/settings": saveSettings };
 
 function authorized(req) {
-    if (!PASSWORD) return true;
+    const password = setting("PASSWORD");
+    if (!password) return true;
     const given = Buffer.from(req.headers.authorization?.replace(/^Basic /, "") || "", "base64").toString().split(":").slice(1).join(":");
     const hash = (text) => crypto.createHash("sha256").update(text).digest();
-    return crypto.timingSafeEqual(hash(given), hash(PASSWORD));
+    return crypto.timingSafeEqual(hash(given), hash(password));
 }
 
 function readJson(req) {
@@ -150,10 +175,12 @@ http.createServer(async (req, res) => {
             return res.writeHead(200, { "Content-Type": TYPES[path.extname(file)] }).end(fs.readFileSync(file));
         }
         if (req.method === "GET" && pathname === "/api/feedback") return send(res, 200, await listFeedback());
+        if (req.method === "GET" && pathname === "/api/settings") return send(res, 200, getSettings());
         if (req.method === "POST" && API[pathname]) return send(res, 200, (await API[pathname](await readJson(req))) || {});
         res.writeHead(404).end();
     } catch (error) {
         console.error(error);
-        send(res, error.message === "invalid" ? 400 : 502, { error: error.message });
+        const code = { invalid: 400, "not configured": 503 }[error.message] || 502;
+        send(res, code, { error: error.message });
     }
 }).listen(PORT, () => console.log(`feedback-desk on :${PORT}`));
