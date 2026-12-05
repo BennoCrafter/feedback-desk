@@ -76,6 +76,8 @@ async function channelMessages(channelId) {
     return all;
 }
 
+const issueInfo = (issue) => ({ number: issue.number, title: issue.title, url: issue.html_url, state: issue.state });
+
 // shortcut: reads every issue of the repo to find markers, switch to the search API if a repo gets thousands.
 async function linkedIssues(repo) {
     const linked = {};
@@ -84,7 +86,7 @@ async function linkedIssues(repo) {
         const { data, next } = await github(url);
         for (const issue of data) {
             const messageId = !issue.pull_request && markedMessage(issue.body);
-            if (messageId) linked[messageId] = { number: issue.number, url: issue.html_url, state: issue.state };
+            if (messageId) (linked[messageId] ||= []).push(issueInfo(issue));
         }
         url = next;
     }
@@ -101,7 +103,7 @@ async function listFeedback() {
 
     const repos = [...new Set(items.map((item) => item.repo).filter(Boolean))];
     const issues = Object.assign({}, ...(await Promise.all(repos.map(linkedIssues))));
-    for (const item of items) Object.assign(item, { issue: issues[item.id] || null, draft: draftIssue(item) });
+    for (const item of items) Object.assign(item, { issues: (issues[item.id] || []).sort((a, b) => a.number - b.number), draft: draftIssue(item) });
 
     return {
         channels: channelIds.map((id) => ({ id, name: channels.find((c) => c.id === id)?.name || id })),
@@ -109,8 +111,21 @@ async function listFeedback() {
     };
 }
 
+const validIds = (channelId, messageId) => /^\d+$/.test(channelId) && /^\d+$/.test(messageId);
+
+/** Posts in the thread on the message, starting it first if needed. A thread has the id of its starter message. */
+async function postInThread(channelId, messageId, name, content) {
+    try {
+        await discord(`/channels/${channelId}/messages/${messageId}/threads`, { method: "POST", body: { name } });
+    } catch {
+        // Most likely the thread exists already; posting below fails loudly if not.
+    }
+    await discord(`/channels/${messageId}/messages`, { method: "POST", body: { content } });
+}
+
+/** A message can get several issues (one feedback, several problems); each carries the same marker. */
 async function createIssue({ channelId, messageId, title, body, labels }) {
-    if (!/^\d+$/.test(channelId) || !/^\d+$/.test(messageId)) throw new Error("invalid");
+    if (!validIds(channelId, messageId)) throw new Error("invalid");
     if (typeof title !== "string" || !title.trim() || typeof body !== "string" || !Array.isArray(labels)) throw new Error("invalid");
     // The repo comes from the message itself, never from the browser.
     const item = parseMessage(await discord(`/channels/${channelId}/messages/${messageId}`), setting("DISCORD_GUILD_ID"));
@@ -123,24 +138,48 @@ async function createIssue({ channelId, messageId, title, body, labels }) {
     const ref = `${item.repo.split("/")[1]}#${issue.number}`;
     let warning = null;
     try {
-        const thread = await discord(`/channels/${channelId}/messages/${messageId}/threads`, { method: "POST", body: { name: ref } });
-        await discord(`/channels/${thread.id}/messages`, { method: "POST", body: { content: `Tracked in [${ref}](<${issue.html_url}>)` } });
+        await postInThread(channelId, messageId, ref, `Tracked in [${ref}](<${issue.html_url}>)`);
     } catch (error) {
         // The issue exists and is linked by its marker; only the Discord note is missing.
         warning = `Issue created, but the thread reply failed: ${error.message}`;
     }
-    return { issue: { number: issue.number, url: issue.html_url, state: issue.state }, warning };
+    return { issue: issueInfo(issue), warning };
+}
+
+/** Deletes an issue for good. Only issues that carry this message's marker, so nothing else can be deleted from here. */
+async function deleteIssue({ channelId, messageId, number }) {
+    if (!validIds(channelId, messageId) || !Number.isInteger(number)) throw new Error("invalid");
+    const item = parseMessage(await discord(`/channels/${channelId}/messages/${messageId}`), setting("DISCORD_GUILD_ID"));
+    if (!item?.repo) throw new Error("This message has no repo.");
+    const { data: issue } = await github(`/repos/${item.repo}/issues/${number}`);
+    if (markedMessage(issue.body) !== messageId) throw new Error("That issue isn't linked to this message.");
+
+    // REST can't delete issues; GraphQL can, with admin rights on the repo.
+    const { data } = await github("/graphql", {
+        method: "POST",
+        body: { query: "mutation($id: ID!) { deleteIssue(input: { issueId: $id }) { clientMutationId } }", variables: { id: issue.node_id } },
+    });
+    if (data.errors) throw new Error(`GitHub: ${data.errors.map((e) => e.message).join("; ")}`);
+
+    const ref = `${item.repo.split("/")[1]}#${number}`;
+    let warning = null;
+    try {
+        await postInThread(channelId, messageId, ref, `Deleted ${ref}`);
+    } catch (error) {
+        warning = `Issue deleted, but the thread reply failed: ${error.message}`;
+    }
+    return { warning };
 }
 
 async function setDismissed({ channelId, messageId, dismissed }) {
-    if (!/^\d+$/.test(channelId) || !/^\d+$/.test(messageId)) throw new Error("invalid");
+    if (!validIds(channelId, messageId)) throw new Error("invalid");
     // shortcut: undo only removes the bot's own ❌, one added by hand in Discord stays.
     await discord(`/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent("❌")}/@me`, { method: dismissed ? "PUT" : "DELETE" });
 }
 
 const STATIC = { "/": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css" };
-const API = { "/api/issues": createIssue, "/api/dismiss": setDismissed, "/api/settings": saveSettings };
+const API = { "/api/issues": createIssue, "/api/issues/delete": deleteIssue, "/api/dismiss": setDismissed, "/api/settings": saveSettings };
 
 function authorized(req) {
     const password = setting("PASSWORD");
