@@ -1,6 +1,6 @@
 // The whole UI: apps on the left, feedback in the middle, the selected message and its issue form on the right.
 const FILTERS = { new: "New", open: "Open", closed: "Closed", dismissed: "Dismissed", all: "All" };
-const CACHE = "feedback-desk:data";
+const CACHE = "feedback-desk:v2";
 // view: "loading" until the first data (cached or fresh), "settings" for the settings form, else "inbox".
 const state = { channels: [], items: [], app: "all", filter: "new", selected: null, view: "loading" };
 
@@ -13,7 +13,11 @@ function h(tag, props = {}, ...children) {
     return el;
 }
 
-const status = (item) => (item.issue ? item.issue.state : item.dismissed ? "dismissed" : "new");
+// Several issues (a split feedback) count as open while any of them is.
+function status(item) {
+    if (item.issues.length) return item.issues.some((issue) => issue.state === "open") ? "open" : "closed";
+    return item.dismissed ? "dismissed" : "new";
+}
 const inApp = (item) => state.app === "all" || item.channelId === state.app;
 const shown = () => state.items.filter((item) => inApp(item) && (state.filter === "all" || status(item) === state.filter));
 
@@ -49,7 +53,7 @@ function renderList() {
                 h("span", { className: "text" }, item.text),
                 h("span", { className: "date" }, ago(item.date)),
                 h("span", { className: "meta" },
-                    h("span", { className: `type ${item.type}` }, item.type), ` · ${item.app}`, item.issue && ` · #${item.issue.number}`))))
+                    h("span", { className: `type ${item.type}` }, item.type), ` · ${item.app}`, item.issues.length > 0 && ` · ${item.issues.map((issue) => `#${issue.number}`).join(", ")}`))))
         : [h("li", { className: "empty" }, "Nothing here.")]));
 }
 
@@ -69,12 +73,6 @@ function renderDetail() {
     const dismiss = h("button", { type: "button", onclick: () => setDismissed(item, !item.dismissed, dismiss, error) },
         item.dismissed ? "Undo dismiss" : "Dismiss");
 
-    if (item.issue) {
-        return $("detail").replaceChildren(meta, message, h("div", { className: "linked" },
-            h("span", { className: `mark ${item.issue.state}` }),
-            h("a", { href: item.issue.url, target: "_blank", rel: "noopener" }, `${item.repo}#${item.issue.number}`),
-            h("span", { className: "note" }, item.issue.state)));
-    }
     if (!item.repo) {
         return $("detail").replaceChildren(meta, message, h("div", { className: "linked" },
             h("p", { className: "note" }, "No repo for this app, so no issue."), dismiss), error);
@@ -84,7 +82,7 @@ function renderDetail() {
     const titleInput = h("input", { name: "title", value: title, required: true });
     const bodyInput = h("textarea", { name: "body", value: body });
     const labelsInput = h("input", { name: "labels", value: item.labels.join(", ") });
-    const submit = h("button", { type: "submit", className: "primary" }, `Create issue in ${item.repo}`);
+    const submit = h("button", { type: "submit", className: "primary" }, `Create ${item.issues.length ? "another issue" : "issue"} in ${item.repo}`);
     const form = h("form", {
         onsubmit: async (event) => {
             event.preventDefault();
@@ -95,7 +93,7 @@ function renderDetail() {
                     channelId: item.channelId, messageId: item.id, title: titleInput.value, body: bodyInput.value,
                     labels: labelsInput.value.split(",").map((l) => l.trim()).filter(Boolean),
                 });
-                item.issue = result.issue;
+                item.issues.push(result.issue);
                 saveCache();
                 render();
                 if (result.warning) $("detail").append(h("p", { className: "error", role: "alert" }, result.warning));
@@ -108,9 +106,37 @@ function renderDetail() {
         h("label", {}, "Title", titleInput),
         h("label", {}, "Body", bodyInput),
         h("label", {}, "Labels, comma-separated", labelsInput),
-        h("div", { className: "actions" }, submit, dismiss),
-        error);
-    $("detail").replaceChildren(meta, message, form);
+        h("div", { className: "actions" }, submit, !item.issues.length && dismiss));
+    if (!item.issues.length) return $("detail").replaceChildren(meta, message, form, error);
+
+    const linked = h("ul", { className: "issues" }, item.issues.map((issue) => {
+        const remove = h("button", { type: "button", className: "danger", onclick: () => deleteIssue(item, issue, remove, error) }, "Delete");
+        return h("li", {},
+            h("span", { className: `mark ${issue.state}`, title: issue.state }),
+            h("a", { href: issue.url, target: "_blank", rel: "noopener" }, `#${issue.number}`),
+            h("span", { className: "issue-title" }, issue.title),
+            remove);
+    }));
+    // A feedback that covers several things can be split into more issues; that form stays folded until asked for.
+    form.hidden = true;
+    const split = h("button", { type: "button", onclick: () => { form.hidden = false; split.parentElement.remove(); titleInput.focus(); } }, "Split off another issue");
+    $("detail").replaceChildren(meta, message, linked, h("div", { className: "actions split" }, split), form, error);
+}
+
+async function deleteIssue(item, issue, button, error) {
+    if (!confirm(`Delete ${item.repo}#${issue.number} for good? GitHub can't bring it back.`)) return;
+    button.disabled = true;
+    error.textContent = "";
+    try {
+        const result = await api("/api/issues/delete", { channelId: item.channelId, messageId: item.id, number: issue.number });
+        item.issues = item.issues.filter((other) => other !== issue);
+        saveCache();
+        render();
+        if (result.warning) $("detail").append(h("p", { className: "error", role: "alert" }, result.warning));
+    } catch (e) {
+        error.textContent = e.message;
+        button.disabled = false;
+    }
 }
 
 async function setDismissed(item, dismissed, button, error) {

@@ -34,6 +34,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body {
     margin: 0;
     height: 100vh;
@@ -131,6 +132,17 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 #detail .error { color: var(--bug); margin: 0; }
 #detail .error:empty { display: none; }
 #detail > .error { margin-bottom: 16px; }
+.issues { border-top: 1px solid var(--line); }
+.issues li {
+    display: grid; grid-template-columns: 16px auto minmax(0, 1fr) auto; align-items: baseline; column-gap: 10px;
+    padding: 10px 0; border-bottom: 1px solid var(--line);
+}
+.issues a { font-variant-numeric: tabular-nums; }
+.issue-title { overflow-wrap: anywhere; }
+#detail .split { margin-top: 16px; }
+.issues + form { border-top: 0; }
+button.danger { color: var(--bug); }
+button.danger:hover { border-color: var(--bug); }
 .linked { border-top: 1px solid var(--line); padding-top: 20px; display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; }
 
 @media (max-width: 900px) {
