@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Feedback</title>
+        <link rel="stylesheet" href="/style.css" />
+    </head>
+    <body>
+        <nav id="apps" aria-label="Apps"></nav>
+        <section id="list-pane" aria-label="Feedback">
+            <header>
+                <div id="filters" role="tablist"></div>
+                <button id="refresh" type="button" title="Reload from Discord and GitHub">Refresh</button>
+            </header>
+            <ul id="list"></ul>
+        </section>
+        <main id="detail"></main>
+        <script src="/app.js"></script>
+    </body>
+</html>
