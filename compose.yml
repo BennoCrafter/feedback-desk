@@ -5,5 +5,5 @@ services:
     environment:
       - TZ=${TZ:-Europe/Berlin}
     ports:
-      - "3000:3000"
+      - "${HOST_PORT:-3000}:3000"
     restart: unless-stopped
