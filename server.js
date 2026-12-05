@@ -171,6 +171,15 @@ async function deleteIssue({ channelId, messageId, number }) {
     return { warning };
 }
 
+/** Deletes the feedback message itself, through the webhook that posted it (the bot's Manage Webhooks is enough). */
+async function deleteFeedback({ channelId, messageId }) {
+    if (!validIds(channelId, messageId)) throw new Error("invalid");
+    const message = await discord(`/channels/${channelId}/messages/${messageId}`);
+    if (!parseMessage(message, setting("DISCORD_GUILD_ID"))) throw new Error("That message isn't feedback.");
+    const webhook = await discord(`/webhooks/${message.webhook_id}`);
+    await discord(`/webhooks/${webhook.id}/${webhook.token}/messages/${messageId}`, { method: "DELETE" });
+}
+
 async function setDismissed({ channelId, messageId, dismissed }) {
     if (!validIds(channelId, messageId)) throw new Error("invalid");
     // shortcut: undo only removes the bot's own ❌, one added by hand in Discord stays.
@@ -179,7 +188,7 @@ async function setDismissed({ channelId, messageId, dismissed }) {
 
 const STATIC = { "/": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css" };
-const API = { "/api/issues": createIssue, "/api/issues/delete": deleteIssue, "/api/dismiss": setDismissed, "/api/settings": saveSettings };
+const API = { "/api/issues": createIssue, "/api/issues/delete": deleteIssue, "/api/dismiss": setDismissed, "/api/feedback/delete": deleteFeedback, "/api/settings": saveSettings };
 
 function authorized(req) {
     const password = setting("PASSWORD");

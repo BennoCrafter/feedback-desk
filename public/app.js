@@ -72,10 +72,11 @@ function renderDetail() {
     const error = h("p", { className: "error", role: "alert" });
     const dismiss = h("button", { type: "button", onclick: () => setDismissed(item, !item.dismissed, dismiss, error) },
         item.dismissed ? "Undo dismiss" : "Dismiss");
+    const remove = h("button", { type: "button", className: "danger", onclick: () => deleteFeedback(item, remove, error) }, "Delete");
 
     if (!item.repo) {
         return $("detail").replaceChildren(meta, message, h("div", { className: "linked" },
-            h("p", { className: "note" }, "No repo for this app, so no issue."), dismiss), error);
+            h("p", { className: "note" }, "No repo for this app, so no issue."), dismiss, remove), error);
     }
 
     const { title, body } = item.draft;
@@ -106,21 +107,38 @@ function renderDetail() {
         h("label", {}, "Title", titleInput),
         h("label", {}, "Body", bodyInput),
         h("label", {}, "Labels, comma-separated", labelsInput),
-        h("div", { className: "actions" }, submit, !item.issues.length && dismiss));
+        h("div", { className: "actions" }, submit, !item.issues.length && dismiss, !item.issues.length && remove));
     if (!item.issues.length) return $("detail").replaceChildren(meta, message, form, error);
 
     const linked = h("ul", { className: "issues" }, item.issues.map((issue) => {
-        const remove = h("button", { type: "button", className: "danger", onclick: () => deleteIssue(item, issue, remove, error) }, "Delete");
+        const deleteButton = h("button", { type: "button", className: "danger", onclick: () => deleteIssue(item, issue, deleteButton, error) }, "Delete");
         return h("li", {},
             h("span", { className: `mark ${issue.state}`, title: issue.state }),
             h("a", { href: issue.url, target: "_blank", rel: "noopener" }, `#${issue.number}`),
             h("span", { className: "issue-title" }, issue.title),
-            remove);
+            deleteButton);
     }));
     // A feedback that covers several things can be split into more issues; that form stays folded until asked for.
     form.hidden = true;
     const split = h("button", { type: "button", onclick: () => { form.hidden = false; split.parentElement.remove(); titleInput.focus(); } }, "Split off another issue");
-    $("detail").replaceChildren(meta, message, linked, h("div", { className: "actions split" }, split), form, error);
+    $("detail").replaceChildren(meta, message, linked, h("div", { className: "actions split" }, split, remove), form, error);
+}
+
+async function deleteFeedback(item, button, error) {
+    const issues = item.issues.length ? ` Its issues (${item.issues.map((i) => `#${i.number}`).join(", ")}) stay on GitHub.` : "";
+    if (!confirm(`Delete this feedback from Discord for good?${issues}`)) return;
+    button.disabled = true;
+    error.textContent = "";
+    try {
+        await api("/api/feedback/delete", { channelId: item.channelId, messageId: item.id });
+        state.items = state.items.filter((other) => other !== item);
+        state.selected = null;
+        saveCache();
+        render();
+    } catch (e) {
+        error.textContent = e.message;
+        button.disabled = false;
+    }
 }
 
 async function deleteIssue(item, issue, button, error) {
